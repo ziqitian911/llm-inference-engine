@@ -34,6 +34,35 @@ add_executable(bench_lmhead
     src/gemm.cpp
     src/threadpool.cpp)
 
+# Benchmarks that write CSV results to bench/results/ (see include/bench_common.h)
+add_executable(bench_roofline
+    src/bench_roofline.cpp)
+
+add_executable(bench_gemm
+    src/bench_gemm.cpp
+    src/tensor.cpp
+    src/gemm.cpp
+    src/threadpool.cpp
+    src/ops.cpp
+    src/gpt2.cpp
+    src/sampling.cpp)
+
+add_executable(bench_kvcache
+    src/bench_kvcache.cpp
+    src/tensor.cpp
+    src/gemm.cpp
+    src/threadpool.cpp
+    src/ops.cpp
+    src/gpt2.cpp
+    src/sampling.cpp
+    src/loader.cpp)
+
+foreach(target bench_roofline bench_gemm bench_kvcache)
+    target_include_directories(${target} PRIVATE include)
+    # recorded in every CSV row, so a Debug-build number can never pass as a real one
+    target_compile_definitions(${target} PRIVATE BENCH_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
+endforeach()
+
 target_include_directories(main PRIVATE include)
 target_include_directories(bench PRIVATE include)
 target_include_directories(bench_lmhead PRIVATE include)
