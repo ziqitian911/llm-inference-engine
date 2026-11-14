@@ -67,6 +67,8 @@ int main(int argc, char **argv)
     const std::vector<int> expected = {15496, 11, 995, 0, 198, 198, 40, 1101, 7926, 11, 475, 314,
                                        1101, 407, 1654, 644, 284, 466, 13, 198, 198, 40, 1101, 7926};
 
+    preheat(args.preheat_s);
+
     // ---- sentinel: one cached decode step at L = 64
     KVCache sentinel_cache;
     std::vector<int> sentinel_ids(64, 198);
@@ -80,12 +82,12 @@ int main(int argc, char **argv)
     const double sentinel_before = sentinel(sentinel_fn);
 
     // =========================================================== phase 1: headline
-    std::cout << "=== phase 1: \"Hello, world!\" + 20 greedy tokens ===\n";
+    const int n_new = args.tokens;
+    std::cout << "=== phase 1: \"Hello, world!\" + " << n_new << " greedy tokens ===\n";
     {
         CsvWriter csv(args.out_dir, "kv_headline", env,
                       {"mode", "prompt_tokens", "new_tokens", "correct", "n", "t_min_s", "t_p10_s",
                        "t_median_s", "t_p90_s", "t_max_s", "tokens_per_s_median", "samples_s"});
-        const int n_new = 20;
         std::vector<int> out_cache, out_nocache;
         const std::vector<Variant> variants = {
             {"no-cache", [&]
@@ -101,10 +103,16 @@ int main(int argc, char **argv)
                  return seconds_between(t0, Clock::now());
              }},
         };
-        const int reps = args.quick ? 2 : 7;
+        // a no-cache run of 100 tokens takes ~30 s: fewer repetitions for long runs
+        const int reps = args.quick ? 2 : (n_new > 50 ? 5 : 7);
         auto samples = run_interleaved(variants, 0.0, reps, reps);
-        const bool ok_cache = out_cache == expected;
-        const bool ok_nocache = out_nocache == expected;
+
+        // the PyTorch reference covers the first 24 ids; beyond that, both modes must agree
+        const size_t n_ref = std::min(expected.size(), out_cache.size());
+        auto matches_ref = [&](const std::vector<int> &out)
+        { return std::equal(expected.begin(), expected.begin() + n_ref, out.begin()); };
+        const bool ok_cache = matches_ref(out_cache) && out_cache == out_nocache;
+        const bool ok_nocache = matches_ref(out_nocache) && out_cache == out_nocache;
 
         double med[2];
         for (int v = 0; v < 2; v++)
@@ -115,12 +123,19 @@ int main(int argc, char **argv)
             std::cout << std::left << std::setw(10) << variants[v].name << std::right << std::fixed
                       << std::setprecision(3) << "median " << st.median << " s  (p10 " << st.p10 << ", p90 "
                       << st.p90 << ", n=" << st.n << ")  " << std::setprecision(1) << n_new / st.median
-                      << " tokens/s  matches PyTorch: " << (ok ? "yes" : "NO") << "\n";
+                      << " tokens/s  correct: " << (ok ? "yes" : "NO") << "\n";
             csv.row({variants[v].name, std::to_string(prompt.size()), std::to_string(n_new), ok ? "yes" : "NO",
                      std::to_string(st.n), fmt(st.min), fmt(st.p10), fmt(st.median), fmt(st.p90), fmt(st.max),
                      fmt(n_new / st.median), join_samples(samples[v], 1.0)});
         }
         std::cout << "speedup (median): " << std::setprecision(2) << med[0] / med[1] << "x\n\n";
+    }
+
+    if (args.headline_only)
+    {
+        report_drift(sentinel_before, sentinel(sentinel_fn));
+        std::cout << "results in " << args.out_dir << "/\n";
+        return 0;
     }
 
     // =========================================================== phase 2: full context
@@ -132,9 +147,9 @@ int main(int argc, char **argv)
                       {"step", "input_tokens", "context_len", "forward_ms", "lm_head_ms", "total_ms"});
         KVCache cache;
         double total = 0, ttft = 0;
-        const int n_new = total_len - (int)prompt.size();
+        const int n_gen = total_len - (int)prompt.size();
 
-        for (int step = 0; step < n_new; step++)
+        for (int step = 0; step < n_gen; step++)
         {
             std::vector<int> input = step == 0 ? seq : std::vector<int>{seq.back()};
             StepResult r = timed_step(input, m, wte, cache);
@@ -147,17 +162,17 @@ int main(int argc, char **argv)
             csv.row({std::to_string(step), std::to_string(input.size()), std::to_string(cache.len),
                      fmt(r.forward_s * 1e3), fmt(r.lm_head_s * 1e3), fmt(ms)});
 
-            if ((step + 1) % 100 == 0 || step == n_new - 1)
-                std::cout << "  step " << std::setw(4) << step + 1 << "/" << n_new << "  context " << std::setw(4)
+            if ((step + 1) % 100 == 0 || step == n_gen - 1)
+                std::cout << "  step " << std::setw(4) << step + 1 << "/" << n_gen << "  context " << std::setw(4)
                           << cache.len << "  this step " << std::fixed << std::setprecision(2) << ms << " ms\n";
         }
 
         const bool ok_ref = std::equal(expected.begin(), expected.end(), seq.begin());
         std::cout << "first 20 tokens match PyTorch: " << (ok_ref ? "yes" : "NO") << "\n";
-        const bool ok_gen = generate(prompt, m, n_new) == seq;
+        const bool ok_gen = generate(prompt, m, n_gen) == seq;
         std::cout << "matches generate(): " << (ok_gen ? "yes" : "NO") << "\n";
         std::cout << std::setprecision(1) << "time to first token " << ttft << " ms, total " << total / 1e3
-                  << " s, " << n_new / (total / 1e3) << " tokens/s\n\n";
+                  << " s, " << n_gen / (total / 1e3) << " tokens/s\n\n";
     }
 
     // =========================================================== phase 3: step latency vs L

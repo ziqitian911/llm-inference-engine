@@ -415,8 +415,11 @@ public:
 
 struct Args
 {
-    bool quick = false;                  // --quick: fewer configs and samples (smoke test)
+    bool quick = false;                    // --quick: fewer configs and samples (smoke test)
     std::string out_dir = "bench/results"; // --out DIR
+    double preheat_s = 0;                  // --preheat SECONDS: full load before measuring
+    int tokens = 20;                       // --tokens N: tokens to generate (bench_kvcache phase 1)
+    bool headline_only = false;            // --headline-only: bench_kvcache runs phase 1 only
 };
 
 inline Args parse_args(int argc, char **argv)
@@ -429,13 +432,52 @@ inline Args parse_args(int argc, char **argv)
             a.quick = true;
         else if (s == "--out" && i + 1 < argc)
             a.out_dir = argv[++i];
+        else if (s == "--preheat" && i + 1 < argc)
+            a.preheat_s = std::stod(argv[++i]);
+        else if (s == "--tokens" && i + 1 < argc)
+            a.tokens = std::stoi(argv[++i]);
+        else if (s == "--headline-only")
+            a.headline_only = true;
         else
         {
-            std::cerr << "usage: " << argv[0] << " [--quick] [--out DIR]\n";
+            std::cerr << "usage: " << argv[0]
+                      << " [--quick] [--out DIR] [--preheat SECONDS] [--tokens N] [--headline-only]\n";
             std::exit(1);
         }
     }
     return a;
+}
+
+// Keep every core busy for `seconds`, so the machine reaches its steady (hot) state before
+// measuring. Otherwise a laptop starts cool and slows down during the run (we measured ~7 %
+// drift over 9 minutes without this). Uses all hardware threads, like the heaviest benchmarks.
+inline void preheat(double seconds)
+{
+    if (seconds <= 0)
+        return;
+    std::cout << "preheating for " << seconds << " s (all cores busy) ..." << std::flush;
+    const auto end = Clock::now() + std::chrono::duration<double>(seconds);
+    const int n = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<std::thread> threads;
+    std::vector<float> out(n);
+    for (int t = 0; t < n; t++)
+    {
+        threads.emplace_back(
+            [&, t]
+            {
+                float acc[16];
+                for (int j = 0; j < 16; j++)
+                    acc[j] = 1.0f + j;
+                while (Clock::now() < end)
+                    for (int it = 0; it < 100000; it++)
+                        for (int j = 0; j < 16; j++)
+                            acc[j] = acc[j] * 0.999999f + 1e-7f;
+                out[t] = acc[0];
+            });
+    }
+    for (auto &th : threads)
+        th.join();
+    std::cout << " done\n\n";
 }
 
 // ---------------------------------------------------------------- data

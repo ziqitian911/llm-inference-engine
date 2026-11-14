@@ -89,6 +89,7 @@ int main(int argc, char **argv)
     prefer_performance_cores();
     const Env env = capture_env();
     print_env(env);
+    preheat(args.preheat_s);
 
     const double budget = args.quick ? 0.15 : 0.5; // seconds of samples per variant
     const int min_reps = args.quick ? 3 : 5;

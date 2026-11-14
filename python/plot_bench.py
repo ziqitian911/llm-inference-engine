@@ -95,20 +95,26 @@ def kv_report(results, plots, md):
     md.append("## KV cache\n")
 
     if head_path:
-        rows = read_csv(head_path)
-        md.append(f"Source: `{os.path.basename(head_path)}` — {env_line(rows[0])}\n")
-        md.append('### "Hello, world!" + 20 greedy tokens\n')
-        md.append("| mode | median s | p10 – p90 s | runs | tokens/s | matches PyTorch |")
-        md.append("|---|---:|---:|---:|---:|:---:|")
-        med = {}
-        for r in rows:
-            med[r["mode"]] = float(r["t_median_s"])
-            md.append(
-                f"| {r['mode']} | {float(r['t_median_s']):.3f} | {float(r['t_p10_s']):.3f} – {float(r['t_p90_s']):.3f}"
-                f" | {r['n']} | {float(r['tokens_per_s_median']):.1f} | {r['correct']} |"
-            )
-        if "no-cache" in med and "kv-cache" in med:
-            md.append(f"\n**Speedup: {med['no-cache'] / med['kv-cache']:.2f}×** (ratio of medians)\n")
+        # one run per generation length (--tokens N): keep the newest file for each N
+        by_n = {}
+        for path in sorted(glob.glob(os.path.join(results, "kv_headline_*.csv"))):
+            rows = read_csv(path)
+            by_n[int(rows[0]["new_tokens"])] = (path, rows)
+        md.append('### "Hello, world!" + N greedy tokens, end to end\n')
+        md.append("| N | mode | median s | p10 – p90 s | runs | tokens/s | correct | speedup |")
+        md.append("|---:|---|---:|---:|---:|---:|:---:|---:|")
+        for n in sorted(by_n):
+            path, rows = by_n[n]
+            med = {r["mode"]: float(r["t_median_s"]) for r in rows}
+            speedup = med["no-cache"] / med["kv-cache"] if "no-cache" in med and "kv-cache" in med else None
+            for r in rows:
+                sp = f"**{speedup:.1f}×**" if speedup and r["mode"] == "kv-cache" else ""
+                md.append(
+                    f"| {n} | {r['mode']} | {float(r['t_median_s']):.3f} | {float(r['t_p10_s']):.3f} – "
+                    f"{float(r['t_p90_s']):.3f} | {r['n']} | {float(r['tokens_per_s_median']):.1f} | {r['correct']} | {sp} |"
+                )
+        md.append("\nSources: " + ", ".join(f"`{os.path.basename(p)}`" for p, _ in by_n.values()))
+        md.append(f"— {env_line(by_n[max(by_n)][1][0])}\n")
 
     cache_fit = None
     if step_path:

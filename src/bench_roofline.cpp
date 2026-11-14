@@ -74,6 +74,7 @@ int main(int argc, char **argv)
     prefer_performance_cores();
     const Env env = capture_env();
     print_env(env);
+    preheat(args.preheat_s);
 
     // 32 Mi floats = 128 MB per array, 384 MB total: far beyond L2 and the system cache.
     const size_t N = args.quick ? (size_t(8) << 20) : (size_t(32) << 20);
