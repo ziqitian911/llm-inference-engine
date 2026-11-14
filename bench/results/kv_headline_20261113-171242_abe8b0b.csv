@@ -1,0 +1,3 @@
+timestamp,commit,dirty,cpu,compiler,build_type,hw_threads,power,low_power_mode,mode,prompt_tokens,new_tokens,correct,n,t_min_s,t_p10_s,t_median_s,t_p90_s,t_max_s,tokens_per_s_median,samples_s
+2026-11-13T17:12:42,abe8b0b,clean,Apple M4 Pro,Homebrew Clang 22.1.0,Release,14,AC Power,0,no-cache,4,20,yes,7,1.55544,1.55668,1.56232,1.57505,1.58945,12.8015,1.58945;1.56132;1.5575;1.55544;1.56544;1.56232;1.56261
+2026-11-13T17:12:42,abe8b0b,clean,Apple M4 Pro,Homebrew Clang 22.1.0,Release,14,AC Power,0,kv-cache,4,20,yes,7,0.200486,0.200897,0.202135,0.203215,0.203456,98.9437,0.201171;0.202375;0.200486;0.203055;0.201243;0.203456;0.202135
