@@ -20,6 +20,14 @@ __host__ void gelu(CudaTensor &tensor);
 __host__ void residual(CudaTensor &a, const CudaTensor &b);
 
 /**
+ * @brief Softmax along the last dimension on the GPU, in place (one block per row).
+ *
+ * Same result as the CPU softmax(const Tensor&), but the data stays in GPU memory.
+ * @param x GPU tensor; every row of length dim(last) is replaced by its softmax.
+ */
+__host__ void softmax(CudaTensor &x);
+
+/**
  * @brief LayerNorm over the last dimension on the GPU (one block per row).
  * @param input [T, d] GPU tensor.
  * @param weight [d] gamma.

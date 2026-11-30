@@ -137,6 +137,73 @@ __global__ void layernorm_kernel(
 }
 
 /**
+ * @brief Row-wise softmax, in place. One block per row (same pattern as layernorm).
+ *
+ * Two block-wide reductions: first the row max (for numerical stability),
+ * then the sum of exp(x - max); finally every element becomes exp(x - max) / sum.
+ * @param data [rows, L] device pointer, overwritten with the result.
+ * @param L row length (may be smaller than the block: idle threads still join the reductions).
+ */
+__global__ void softmax_kernel(float *data, const int L)
+{
+    __shared__ float partial[LN_THREADS];
+    const int tid = threadIdx.x;
+    float *row = data + blockIdx.x * L; // this block's row
+
+    // ---- 1. row max ----
+    // start from -INFINITY (identity of max): a thread with no element hands in
+    // a value that never wins
+    float m = -INFINITY;
+    for (int i = tid; i < L; i += blockDim.x)
+    {
+        m = fmaxf(m, row[i]);
+    }
+    partial[tid] = m;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2)
+    {
+        if (tid < stride)
+        {
+            partial[tid] = fmaxf(partial[tid], partial[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    const float row_max = partial[0];
+    // partial is reused below: wait until everyone has read partial[0]
+    __syncthreads();
+
+    // ---- 2. row sum of exp(x - max) ----
+    // start from 0 (identity of +)
+    float sum = 0.0f;
+    for (int i = tid; i < L; i += blockDim.x)
+    {
+        sum += expf(row[i] - row_max);
+    }
+    partial[tid] = sum;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2)
+    {
+        if (tid < stride)
+        {
+            partial[tid] += partial[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    const float row_sum = partial[0];
+
+    // ---- 3. write back ----
+    // each thread only touches its own elements, so no sync needed
+    for (int i = tid; i < L; i += blockDim.x)
+    {
+        row[i] = expf(row[i] - row_max) / row_sum;
+    }
+}
+
+/**
  * @brief One thread per element: out[i] += bias[column of i] (broadcast over rows).
  * @param a [M, N] output, device pointer, updated in place.
  * @param b [N] bias, device pointer; every row reuses the same N values.
@@ -197,6 +264,15 @@ __host__ void gelu(CudaTensor &tensor)
     launch is asynchronous: this only catches launch errors (bad config etc.).
     no sync here; a later cudaMemcpy waits for the kernel automatically.
     */
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__host__ void softmax(CudaTensor &x)
+{
+    const int L = x.dim(x.shape().size() - 1); // last dim = row length
+    const int rows = x.size() / L;
+
+    softmax_kernel<<<rows, LN_THREADS>>>(x.data(), L);
     CUDA_CHECK(cudaGetLastError());
 }
 

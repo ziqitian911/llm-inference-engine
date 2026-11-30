@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -310,4 +311,65 @@ TEST(CudaOps, EmbeddingRejectsBadInputs)
 
     EXPECT_THROW(embedding(d_ids.get(), 4, wte, narrow_wpe), std::invalid_argument); // widths differ
     EXPECT_THROW(embedding(d_ids.get(), 4, wte, wpe, 13), std::invalid_argument);    // 13 + 4 > 16
+}
+
+/**
+ * Softmax: CPU softmax is the reference.
+ * Two shapes:
+ *  - [4, 768]: rows longer than the block (256), so each thread handles 3 elements;
+ *    using data instead of this block's row would break rows 1..3.
+ *  - [12, 5]: rows much shorter than the block (like decode scores), so 251 threads
+ *    per block get no element; a wrong reduction start value (0 instead of -inf)
+ *    would show up because some rows are all negative.
+ * Also checks a row containing -inf (masked positions) becomes exactly 0.
+ * Tolerance 1e-5: outputs are in [0, 1]; only the summation order differs.
+ */
+static void check_softmax(const int rows, const int L)
+{
+    std::vector<float> x(rows * L);
+    for (int i = 0; i < rows * L; i++)
+    {
+        // includes all-negative rows and rows with large values (stability check)
+        x[i] = 3.0f * std::sin(0.37f * i) - 0.5f * (i / L) + (i % 7 == 0 ? 20.0f : 0.0f);
+    }
+
+    const Tensor cpu_x({rows, L}, x);
+    const Tensor expected = softmax(cpu_x);
+
+    CudaTensor gpu_x(cpu_x);
+    softmax(gpu_x);
+    const Tensor actual = gpu_x.to_host();
+
+    ASSERT_EQ(expected.shape(), actual.shape());
+    for (int i = 0; i < rows * L; i++)
+    {
+        EXPECT_NEAR(actual[i], expected[i], 1e-5f) << "mismatch at index " << i;
+    }
+}
+
+TEST(CudaOps, SoftmaxMatchesCpuLongRows)
+{
+    check_softmax(4, 768);
+}
+
+TEST(CudaOps, SoftmaxMatchesCpuShortRows)
+{
+    check_softmax(12, 5);
+}
+
+TEST(CudaOps, SoftmaxMaskedEntriesBecomeZero)
+{
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    // one causal-mask-like row: last two positions are in the future
+    const Tensor cpu_x({1, 4}, {1.0f, 2.0f, neg_inf, neg_inf});
+
+    CudaTensor gpu_x(cpu_x);
+    softmax(gpu_x);
+    const Tensor actual = gpu_x.to_host();
+
+    // softmax of {1, 2} = {0.2689, 0.7311}
+    EXPECT_NEAR(actual[0], 0.268941f, 1e-5f);
+    EXPECT_NEAR(actual[1], 0.731059f, 1e-5f);
+    EXPECT_EQ(actual[2], 0.0f);
+    EXPECT_EQ(actual[3], 0.0f);
 }
