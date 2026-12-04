@@ -204,6 +204,41 @@ __global__ void softmax_kernel(float *data, const int L)
 }
 
 /**
+ * @brief One thread per (row i, column j) of Q: moves q, k and v at that spot.
+ *
+ * Each qkv row is [ q (d) | k (d) | v (d) ]. q goes to row i of Q;
+ * k and v are appended to the caches at row len + i (after the old tokens).
+ * @param qkv [T, 3d] output of c_attn.
+ * @param q [T, d] output.
+ * @param k_cache [context, d] key cache, rows len .. len+T-1 are written.
+ * @param v_cache [context, d] value cache, same rows.
+ * @param T number of new tokens.
+ * @param d model width (768).
+ * @param len tokens already in the cache.
+ */
+__global__ void split_qkv_kernel(
+    const float *qkv,
+    float *q,
+    float *k_cache,
+    float *v_cache,
+    const int T,
+    const int d,
+    const int len)
+{
+    const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+    if (tid < T * d)
+    {
+        const int i = tid / d;
+        const int j = tid % d;
+
+        const int src = i * 3 * d + j;
+        const int cache_dst = (len + i) * d + j;
+        q[i * d + j] = qkv[src];
+        k_cache[cache_dst] = qkv[src + d];
+        v_cache[cache_dst] = qkv[src + 2 * d];
+    }
+}
+/**
  * @brief One thread per element: out[i] += bias[column of i] (broadcast over rows).
  * @param a [M, N] output, device pointer, updated in place.
  * @param b [N] bias, device pointer; every row reuses the same N values.
@@ -274,6 +309,36 @@ __host__ void softmax(CudaTensor &x)
 
     softmax_kernel<<<rows, LN_THREADS>>>(x.data(), L);
     CUDA_CHECK(cudaGetLastError());
+}
+
+__host__ CudaTensor split_qkv(
+    const CudaTensor &qkv,
+    CudaTensor &k_cache,
+    CudaTensor &v_cache,
+    const int len)
+{
+    const int T = qkv.dim(0);
+    const int d = qkv.dim(1) / 3;
+
+    if (qkv.dim(1) != 3 * d || k_cache.dim(1) != d || v_cache.dim(1) != d)
+    {
+        throw std::invalid_argument("split_qkv: qkv must be [T, 3d] and caches [context, d]");
+    }
+    // new rows len .. len+T-1 must fit in the cache
+    if (len < 0 || len + T > k_cache.dim(0) || len + T > v_cache.dim(0))
+    {
+        throw std::invalid_argument("split_qkv: cache is full");
+    }
+
+    CudaTensor q({T, d});
+
+    const int threads = 256;
+    const int blocks = (T * d + threads - 1) / threads;
+
+    split_qkv_kernel<<<blocks, threads>>>(
+        qkv.data(), q.data(), k_cache.data(), v_cache.data(), T, d, len);
+    CUDA_CHECK(cudaGetLastError());
+    return q;
 }
 
 __host__ void residual(CudaTensor &a, const CudaTensor &b)

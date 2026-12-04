@@ -78,3 +78,20 @@ __host__ CudaTensor embedding(
     const CudaTensor &wte,
     const CudaTensor &wpe,
     const int start_pos = 0);
+
+/**
+ * @brief Split the c_attn output: returns Q, appends K and V to the caches at row len.
+ *
+ * Each qkv row is [ q | k | v ], d numbers each. Pure data movement, no math.
+ * @param qkv [T, 3d] GPU tensor.
+ * @param k_cache [context, d] GPU tensor; rows len .. len+T-1 are overwritten.
+ * @param v_cache [context, d] GPU tensor; same rows.
+ * @param len number of tokens already in the cache.
+ * @return new [T, d] GPU tensor Q.
+ * @throws std::invalid_argument on bad shapes or if len + T exceeds the cache.
+ */
+__host__ CudaTensor split_qkv(
+    const CudaTensor &qkv,
+    CudaTensor &k_cache,
+    CudaTensor &v_cache,
+    const int len);

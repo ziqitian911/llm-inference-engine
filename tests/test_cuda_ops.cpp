@@ -373,3 +373,85 @@ TEST(CudaOps, SoftmaxMaskedEntriesBecomeZero)
     EXPECT_EQ(actual[2], 0.0f);
     EXPECT_EQ(actual[3], 0.0f);
 }
+
+/**
+ * split_qkv: pure data movement, so results must match EXACTLY (EXPECT_EQ, no tolerance).
+ * Reference: built by hand on the CPU from the definition
+ *   Q[i][j]             = qkv[i][j]
+ *   k_cache[len + i][j] = qkv[i][d + j]
+ *   v_cache[len + i][j] = qkv[i][2d + j]
+ * Every qkv value is distinct (its own flat index), so reading the wrong
+ * column or row would always show up.
+ * The caches start filled with a sentinel (-7): rows outside len .. len+T-1
+ * must still hold it afterwards, i.e. old tokens are never touched.
+ *  - prefill: len = 0, T = 4
+ *  - decode:  len = 4, T = 1 (writing to row 0 instead of row len is caught here)
+ */
+static void check_split_qkv(const int T, const int len)
+{
+    const int d = 768;
+    const int context = 16;
+    const float sentinel = -7.0f;
+
+    std::vector<float> qkv_v(T * 3 * d);
+    for (int i = 0; i < T * 3 * d; i++)
+    {
+        qkv_v[i] = static_cast<float>(i);
+    }
+
+    const CudaTensor qkv(Tensor({T, 3 * d}, qkv_v));
+    const std::vector<float> filled(context * d, sentinel);
+    CudaTensor k_cache(Tensor({context, d}, filled));
+    CudaTensor v_cache(Tensor({context, d}, filled));
+
+    const Tensor q = split_qkv(qkv, k_cache, v_cache, len).to_host();
+    const Tensor k = k_cache.to_host();
+    const Tensor v = v_cache.to_host();
+
+    ASSERT_EQ(q.shape(), (std::vector<int>{T, d}));
+    for (int i = 0; i < T; i++)
+    {
+        for (int j = 0; j < d; j++)
+        {
+            EXPECT_EQ(q[i * d + j], qkv_v[i * 3 * d + j]) << "Q mismatch at row " << i << " col " << j;
+        }
+    }
+
+    for (int r = 0; r < context; r++)
+    {
+        const bool written = (r >= len && r < len + T);
+        for (int j = 0; j < d; j++)
+        {
+            const float k_want = written ? qkv_v[(r - len) * 3 * d + d + j] : sentinel;
+            const float v_want = written ? qkv_v[(r - len) * 3 * d + 2 * d + j] : sentinel;
+            EXPECT_EQ(k[r * d + j], k_want) << "k_cache mismatch at row " << r << " col " << j;
+            EXPECT_EQ(v[r * d + j], v_want) << "v_cache mismatch at row " << r << " col " << j;
+        }
+    }
+}
+
+TEST(CudaOps, SplitQkvPrefill)
+{
+    check_split_qkv(4, 0);
+}
+
+TEST(CudaOps, SplitQkvDecode)
+{
+    check_split_qkv(1, 4);
+}
+
+TEST(CudaOps, SplitQkvRejectsBadInputs)
+{
+    const int d = 8;
+    const CudaTensor qkv({2, 3 * d});
+    CudaTensor k_cache({4, d});
+    CudaTensor v_cache({4, d});
+
+    EXPECT_THROW(split_qkv(qkv, k_cache, v_cache, 3), std::invalid_argument); // 3 + 2 > 4 rows
+
+    CudaTensor narrow_cache({4, d - 1});
+    EXPECT_THROW(split_qkv(qkv, narrow_cache, v_cache, 0), std::invalid_argument); // width != d
+
+    const CudaTensor bad_qkv({2, 3 * d + 1});
+    EXPECT_THROW(split_qkv(bad_qkv, k_cache, v_cache, 0), std::invalid_argument); // not a multiple of 3
+}
