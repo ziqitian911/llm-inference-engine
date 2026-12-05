@@ -666,3 +666,53 @@ __host__ CudaTensor attention(
     return linear(y, proj_weight, proj_bias);                      // [T, d]
 }
 
+__host__ CudaTensor mlp(
+    const CudaTensor &input,
+    const CudaTensor &fc_weight,
+    const CudaTensor &fc_bias,
+    const CudaTensor &proj_weight,
+    const CudaTensor &proj_bias)
+{
+    CudaTensor hidden = linear(input, fc_weight, fc_bias); // [T, 4d]
+    gelu(hidden);                                          // in place
+    return linear(hidden, proj_weight, proj_bias);         // [T, d]
+}
+
+__host__ CudaTensor lm_head(const CudaTensor &hidden, const CudaTensor &wte)
+{
+    const int T = hidden.dim(0);
+    const int d = hidden.dim(1);
+    const int vocab = wte.dim(0);
+
+    if (wte.dim(1) != d)
+    {
+        throw std::invalid_argument("lm_head: wte width must equal the hidden width");
+    }
+
+    CudaTensor logits({1, vocab});
+
+    // only the last token's row predicts the next token; point at it, no copy
+    const float *last = hidden.data() + (T - 1) * d;
+
+    const float alpha = 1.0f, beta = 0.0f;
+
+    /*
+    GEMV: logits[v] = sum_k wte[v][k] * last[k], one dot product per vocab row.
+    Row-major wte [vocab, d] looks to column-major cuBLAS like a [d, vocab] matrix
+    (leading dimension d). Asking for its transpose (CUBLAS_OP_T) gives [vocab, d] x [d] = [vocab]:
+    exactly "every row of wte dotted with last", with no transposed copy of wte (154 MB).
+    */
+    cublasSgemv(
+        get_cublas_handle(),
+        CUBLAS_OP_T,
+        d, vocab,
+        &alpha,
+        wte.data(), d,
+        last, 1,
+        &beta,
+        logits.data(), 1);
+
+    CUDA_CHECK(cudaGetLastError());
+    return logits;
+}
+

@@ -153,3 +153,28 @@ __host__ CudaTensor attention(
     CudaTensor &v_cache,
     const int len,
     const int n_head = 12);
+
+/**
+ * @brief GPT-2 MLP on the GPU: linear -> gelu -> linear (same as the CPU mlp).
+ * @param input [T, d] output of ln_2.
+ * @param fc_weight [d, 4d], fc_bias [4d], proj_weight [4d, d], proj_bias [d].
+ * @return new [T, d] GPU tensor.
+ */
+__host__ CudaTensor mlp(
+    const CudaTensor &input,
+    const CudaTensor &fc_weight,
+    const CudaTensor &fc_bias,
+    const CudaTensor &proj_weight,
+    const CudaTensor &proj_bias);
+
+/**
+ * @brief Next-token logits from the last row of the hidden states (cuBLAS GEMV).
+ *
+ * Weight tying: the weight is wte itself, used as [vocab, d] without a transposed copy. No bias.
+ * @param hidden [T, d] hidden states after ln_f.
+ * @param wte [vocab, d] token embedding table.
+ * @return new [1, vocab] GPU tensor.
+ * @throws std::invalid_argument if the widths differ.
+ */
+__host__ CudaTensor lm_head(const CudaTensor &hidden, const CudaTensor &wte);
+

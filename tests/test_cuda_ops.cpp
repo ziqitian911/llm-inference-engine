@@ -9,6 +9,7 @@
 #include "cuda_check.h"
 #include "cuda_ops.h"
 #include "cuda_tensor.h"
+#include "gpt2.h"
 #include "ops.h"
 #include "tensor.h"
 
@@ -690,5 +691,60 @@ TEST(CudaOps, AttentionMatchesCpuPrefillThenDecode)
 
     check(pattern({4, d}, 0.05f, 1.0f), 0); // prefill
     check(pattern({1, d}, 0.07f, 1.0f), 4); // decode
+}
+
+/**
+ * GPU mlp vs CPU mlp (already matches PyTorch): real GPT-2 sizes,
+ * prefill-shaped input [4, 768] through [768, 3072] and back.
+ * Tolerance 1e-4: two GEMMs with different summation order.
+ */
+TEST(CudaOps, MlpMatchesCpu)
+{
+    const int d = 768;
+    const Tensor x = pattern({4, d}, 0.05f, 1.0f);
+    const Tensor fc_w = pattern({d, 4 * d}, 0.011f, 0.02f);
+    const Tensor fc_b = pattern({4 * d}, 0.23f, 0.02f);
+    const Tensor proj_w = pattern({4 * d, d}, 0.019f, 0.02f);
+    const Tensor proj_b = pattern({d}, 0.37f, 0.02f);
+
+    const Tensor want = mlp(x, fc_w, fc_b, proj_w, proj_b);
+    const Tensor got = mlp(CudaTensor(x), CudaTensor(fc_w), CudaTensor(fc_b),
+                           CudaTensor(proj_w), CudaTensor(proj_b)).to_host();
+
+    ASSERT_EQ(got.shape(), want.shape());
+    for (int i = 0; i < want.size(); i++)
+    {
+        EXPECT_NEAR(got[i], want[i], 1e-4f) << "mismatch at " << i;
+    }
+}
+
+/**
+ * GPU lm_head vs CPU lm_head: only the LAST row of hidden may be used,
+ * so rows 0 .. T-2 are filled with NaN: touching them would poison the result.
+ * Vocab 1000 (not a multiple of anything special) keeps the test fast.
+ * Tolerance 1e-4: 768-long dot products, different summation order.
+ */
+TEST(CudaOps, LmHeadMatchesCpuAndUsesLastRow)
+{
+    const int d = 768;
+    const int T = 3;
+    const int vocab = 1000;
+
+    std::vector<float> h(T * d, std::numeric_limits<float>::quiet_NaN());
+    for (int k = 0; k < d; k++)
+    {
+        h[(T - 1) * d + k] = std::sin(0.05f * k);
+    }
+    const Tensor hidden({T, d}, h);
+    const Tensor wte = pattern({vocab, d}, 0.013f, 0.1f);
+
+    const Tensor want = lm_head(hidden, wte);
+    const Tensor got = lm_head(CudaTensor(hidden), CudaTensor(wte)).to_host();
+
+    ASSERT_EQ(got.shape(), (std::vector<int>{1, vocab}));
+    for (int v = 0; v < vocab; v++)
+    {
+        EXPECT_NEAR(got[v], want[v], 1e-4f) << "mismatch at vocab " << v;
+    }
 }
 

@@ -80,6 +80,8 @@ if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
         src/ops.cpp
         src/gemm.cpp
         src/threadpool.cpp
+        src/gpt2.cpp
+        src/sampling.cpp
         src/cuda/cuda_tensor.cu
         src/cuda/cuda_ops.cu
         src/cuda/cublas_handle.cu)
