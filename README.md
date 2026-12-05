@@ -1,8 +1,61 @@
-# mini-inference-engine
+# llm-inference-engine
 
-A neural-network inference engine **written from scratch in C++20**, with no deep-learning libraries. It loads an MLP trained in PyTorch and classifies MNIST digits with the same prediction as PyTorch. Its matrix-multiply (GEMM) core is then optimized step by step and measured at every step: **1.8 &rarr; 312 GFLOPS (~170&times;) on an Apple M4 Pro CPU**, plus hand-written CUDA kernels benchmarked against cuBLAS on an NVIDIA GPU.
+An inference engine **written from scratch in C++20 and CUDA**, with no deep-learning libraries. It started as an MNIST MLP and grew into **GPT-2 small (124M) text generation on the CPU and the GPU**, with a KV cache, greedy decoding and top-k / top-p sampling. Every step is checked against PyTorch and measured:
 
-## Benchmarks
+| | CPU (Apple M4 Pro) | GPU (RTX 5070 Ti Laptop) |
+|:---|---:|---:|
+| GPT-2 small, 20 new tokens | 8.3 &rarr; **103 tokens/s** (~12&times;) | **~510 tokens/s** (~14&times; the CPU on the same machine) |
+| Square GEMM, N=2048 | 1.8 &rarr; **312 GFLOPS** (~170&times;) | hand-written kernel at ~14% of cuBLAS |
+
+Greedy output matches PyTorch token for token on both backends.
+
+## From MNIST MLP to GPT-2
+
+```
+token ids ─▶ embedding (wte + wpe) ─▶ 12 × block ─▶ ln_f ─▶ lm_head (tied to wte) ─▶ logits ─▶ pick next token
+                                        │
+                     x += attention(layernorm(x))     causal, 12 heads, KV cache
+                     x += mlp(layernorm(x))           linear → GELU → linear
+```
+
+Every part was written and checked against PyTorch one at a time: embedding, LayerNorm, GELU, MLP, causal multi-head attention, then the 12 blocks, `ln_f` and `lm_head` (logits match), then generation. Tokenization stays in Python; the engine only sees token ids.
+
+- **Weights**: `python/export_gpt2.py` writes all 148 tensors into one file (`[count]`, then per tensor `[name_len][name][ndim][dims][float32 data]`). `loader.*` reads it into a name &rarr; `Tensor` map. GPT-2's `Conv1D` already stores weights as `[in, out]`, so nothing is transposed.
+- **KV cache**: keys and values of past tokens are preallocated per layer (`[1024, 768]`). Prefill runs the whole prompt once; each decode step runs only the newest token, whose query attends to all cached keys (`scores` is `[T, len + T]`, masked where `j > len + i`).
+- **Sampling**: temperature &rarr; top-k &rarr; softmax &rarr; top-p &rarr; draw, with a fixed seed. `temperature = 0` means greedy; `top_k = 1` must equal greedy, which `main` checks.
+
+### CPU: 8.3 &rarr; 103 tokens/s (Apple M4 Pro)
+
+"Hello, world!" + 20 greedy tokens, Release build.
+
+| Step | Time | tokens/s |
+|:---|---:|---:|
+| No KV cache (recompute the whole sequence every step) | 2.41 s | 8.3 |
+| KV cache | 1.02 s | 19.5 |
+| Move `Tensor::operator[]` into the header so it can inline | 0.44 s | 45.8 |
+| `lm_head`: 8 independent accumulators | 0.19 s | 103 |
+
+- **The KV cache gave 2.3&times;, not 12&times;.** Timing each part showed why: `lm_head` (`[1, 768] × [768, 50257]`, reading all 154 MB of `wte` every token) was ~44 ms per step, ~85% of the total. Amdahl's law.
+- **An out-of-line `operator[]` blocked vectorization.** `-Rpass-missed` showed the loop could not be vectorized because the call was defined in another `.cpp`. Moving it into the class: `lm_head` 44 &rarr; 15 ms per step.
+- **Vectorized multiplies, serial adds.** The assembly then showed `fmul.4s` but 16 serial `fadd` instructions: floating-point addition is not associative, so the compiler must keep one `sum += ...` chain in order. Splitting it into independent accumulators: 1 &rarr; 4 &rarr; 8 sums = 15.4 &rarr; 6.8 &rarr; 3.65 ms; 16 sums was slower (4.1 ms). Letting the compiler reorder (`#pragma clang fp reassociate(on)`) reached 2.0 ms. I kept the hand-written version because it does not depend on a Clang-only pragma. At 2.0 ms the step reads `wte` at ~77 GB/s, still well below the M4 Pro's 273 GB/s, so there is room left.
+
+### GPU: ~510 tokens/s (RTX 5070 Ti Laptop)
+
+Same prompt and output, compared with the CPU path on the same laptop (Intel Core Ultra 9 275HX):
+
+| Backend | Time (20 tokens) | tokens/s |
+|:---|---:|---:|
+| CPU | ~0.57 s | ~35 |
+| GPU | ~0.039 s | ~510 |
+
+*GPU time is the second run; the 0.33 s weight upload and one-time setup are not counted.*
+
+- **Weights stay on the GPU.** `GPT2Cuda` uploads the weights once (~500 MB). Per step, only the token ids go in (4 bytes each) and the logits come out (~200 KB); the KV cache, hidden states and all intermediates never leave the GPU. Sampling runs on the CPU and is shared with the CPU path.
+- **What runs where.** GEMMs (`c_attn`, `c_proj`, MLP) and `lm_head` (a GEMV on `wte`, with no transposed copy) use cuBLAS. Everything else is a hand-written kernel: embedding, bias add, GELU, residual add, LayerNorm and softmax (one block per row with a shared-memory tree reduction), splitting Q/K/V into the cache, attention scores with the causal mask, and the weighted sum of V (written straight into the concatenated-heads layout).
+- **`CudaTensor`** owns device memory through `unique_ptr<float, cudaFree>` (Rule of Zero, move-only), next to the CPU `Tensor`, which manages a raw buffer by hand (Rule of Five) on purpose.
+- **Checked against the CPU, piece by piece.** Each GPU op has a GoogleTest comparing it with the CPU version (which matches PyTorch), including prefill and decode shapes, sentinel values (NaN or a marker) in rows a kernel must not touch, and bad-shape errors. `compute-sanitizer memcheck` reports 0 errors.
+
+## GEMM optimization (milestones 2 and 3)
 
 Square N&times;N `float32` matrix multiply, GFLOPS = 2N&sup3; / time (higher is better).
 
@@ -25,7 +78,7 @@ Square N&times;N `float32` matrix multiply, GFLOPS = 2N&sup3; / time (higher is 
 
 *Each number: one warm-up run, then the minimum of 5 timed runs. Every result is checked against the naive output. CPU rows time a whole `matmul()` call, including output allocation; GPU rows time the kernel only (cudaEvent), without host&harr;device copies. CPU and GPU were measured on different machines, so compare within a table, not across. See `src/bench.cpp`.*
 
-## Key findings
+### Key findings
 
 **CPU**
 
@@ -33,53 +86,74 @@ Square N&times;N `float32` matrix multiply, GFLOPS = 2N&sup3; / time (higher is 
 - **One keyword unlocked SIMD.** After reordering the loops (`ijk` &rarr; `ikj`) for sequential memory access, adding `__restrict__` told the compiler the matrices don't overlap, so it auto-vectorized the inner loop with NEON (confirmed with `-Rpass=loop-vectorize`): ~1.1 &rarr; ~32 GFLOPS.
 - **Same optimization, opposite result.** Cache blocking was slower than plain reordering on the M4 Pro (27 vs. 33 GFLOPS at N=2048, 16 MB L2), but ~30% faster on an Intel Core Ultra 9 275HX. Optimizations are hardware-specific; measure on the target.
 - **A thread pool isn't automatically faster.** On the M4 Pro, a persistent pool and spawning threads per call tie at every size. On the Intel machine the pool was ~1.9&times; faster at N=512, likely because thread startup is a large share of a ~1 ms job.
+- **Decode is a different shape.** For `lm_head` with one token (`[1, 768] × [768, 50257]`), multithreading by rows left 13 of 14 threads idle and was slower than one thread: a single-row GEMM (GEMV) has to be split by columns, and it is limited by memory bandwidth, not compute (`src/bench_lmhead.cpp`).
 
 **GPU**
 
 - **Aliasing, again.** Accumulating directly into the output array (`c[...] +=`) forced a global-memory write every iteration; accumulating in a local variable and writing once made the GPU matmul ~2.4&times; faster (end-to-end, N=2048). The compiler can't keep `c[...]` in a register because it can't prove the pointers don't alias: the same lesson as `__restrict__` on the CPU.
 - **Shared-memory tiling: 1.4&times;, not 16&times;.** Tiling cuts global-memory reads by 16&times; in theory, but the kernel only got ~1.4&times; faster. I suspect the L1/L2 caches already absorbed much of that reuse in the naive kernel, and the bottleneck moved to shared memory (not yet verified with Nsight Compute).
 - **cuBLAS is ~7&times; faster than my best kernel.** The main gap is register tiling (each thread computes many outputs), plus vectorized loads, double buffering, and avoiding shared-memory bank conflicts.
-- **The kernel is not the whole story.** At N=2048, cuBLAS's kernel is ~7&times; faster than mine, but end-to-end only ~2&times;: host&harr;device copies take ~5 ms of its ~6 ms total. Real engines keep weights resident on the GPU.
+- **The kernel is not the whole story.** At N=2048, cuBLAS's kernel is ~7&times; faster than mine, but end-to-end only ~2&times;: host&harr;device copies take ~5 ms of its ~6 ms total. This is why the GPT-2 path keeps the weights resident on the GPU.
 
 ## Quick start
 
-Requires a C++20 compiler and CMake &ge; 3.20. CUDA is optional.
+Requires a C++20 compiler and CMake &ge; 3.20. CUDA is optional: the GPU backend is built automatically when a CUDA compiler is found (`-DENABLE_CUDA=OFF` forces a CPU-only build).
 
 ```bash
-# 1) train the MLP and export weights + a test image (one-time; needs Python + PyTorch)
-pip install torch torchvision numpy
-python python/export.py          # writes model/*.bin
+# 1) export GPT-2 small weights (one-time; needs Python, PyTorch and transformers)
+pip install torch transformers numpy
+python python/export_gpt2.py     # writes model/gpt2.bin (~500 MB)
 
-# 2) build and run
+# 2) build and run (from the repository root)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/main                     # prints the logits and the predicted digit
+./build/main                     # CPU (and GPU, if built) generation + checks against PyTorch
 ./build/bench                    # GEMM benchmark
+
+# 3) unit tests (GPU ops vs the CPU reference; CUDA builds only)
+ctest --test-dir build --output-on-failure
 ```
 
-The CUDA backend is built automatically when a CUDA compiler is found. To force a CPU-only build, add `-DENABLE_CUDA=OFF`.
+`main` prints token ids. To read them as text:
 
-## How it works
-
-```
-28×28 image ──▶ Tensor ──▶ Linear(784→128) ──▶ ReLU ──▶ Linear(128→10) ──▶ Softmax ──▶ argmax ──▶ digit
+```bash
+python -c "from transformers import GPT2TokenizerFast as T; print(T.from_pretrained('gpt2').decode([15496, 11, 995, 0, 775, 423]))"
 ```
 
-- **`Tensor`**: an N-dimensional array over a raw heap buffer with row-major strides. It manages its own memory (RAII + Rule of Five) on purpose, to practice C++ resource management.
-- **Operators**: `ops.*` (ReLU, Linear, Softmax) and `gemm.*` (matmul with selectable modes: Naive / Reorder / Blocked / Threaded / ThreadedPool, plus CUDA / BlockedCUDA / CUBLAS when built with CUDA). The thread pool (`threadpool.*`) is hand-written with `std::mutex`, `std::condition_variable` and a task queue.
-- **Weights**: `python/export.py` trains the MLP in PyTorch and dumps each tensor as raw `float32`; `loader.*` reads them back with `std::ifstream`. PyTorch stores `Linear` weights as `[out, in]`, so they are transposed on export to match the C++ GEMM.
+With temperature 0.8, top-k 50 and top-p 0.9, "Hello, world!" continues as *"We have just finished up a few more days of work on our "Final Fantasy XV" and ..."*.
 
-## Limitations
+The original MNIST MLP (milestone 1: `python/export.py`, prediction `7`, same as PyTorch) is still in the history: `src/main.cpp` at commit `0bd14fa` is the last version that runs it.
 
-- The tiled CUDA kernel assumes matrix sizes are multiples of 16 (no partial tiles).
-- Each GPU call allocates device memory and copies data both ways; a real engine would keep weights on the device.
-- Benchmarks use square matrices; the cuBLAS call was not separately tested on non-square shapes.
-- `float32` only, one model (MNIST MLP), no batching, operator fusion, or quantization.
+## Code map
+
+| Path | What |
+|:---|:---|
+| `include/tensor.h`, `src/tensor.cpp` | `Tensor`: N-dimensional array over a raw heap buffer, row-major strides, RAII + Rule of Five |
+| `src/ops.cpp` | CPU operators: linear, ReLU, softmax, embedding, LayerNorm, GELU, MLP, attention with KV cache |
+| `src/gpt2.cpp` | CPU GPT-2: blocks, forward, `lm_head`, generate |
+| `src/sampling.cpp` | temperature, top-k, top-p, sampling |
+| `src/gemm.cpp`, `src/threadpool.cpp` | GEMM modes (naive / reorder / blocked / threaded / thread pool) and the hand-written thread pool |
+| `src/cuda/cuda_tensor.cu` | `CudaTensor`: device memory, upload / download |
+| `src/cuda/cuda_ops.cu` | GPU operators (kernels + cuBLAS) |
+| `src/cuda/gpt2_cuda.cu` | `GPT2Cuda`: weights resident on the GPU, KV cache, forward, generate |
+| `src/cuda/gemm.cu` | CUDA GEMM kernels for the benchmark (naive, tiled, cuBLAS) |
+| `tests/` | GoogleTest unit tests |
+
+## Limitations and future work
+
+- **Attention kernels are naive.** One thread per score and per output value: each query row is re-read for every key. A FlashAttention-style kernel (tiling Q/K/V in shared memory and fusing scores, softmax and the weighted sum) is the natural next step.
+- **GPU intermediates are allocated per op.** Every op `cudaMalloc`s its output; a real engine reuses buffers or uses a caching allocator.
+- **`float32` only.** No int8 / int4 weight quantization yet.
+- **One sequence at a time.** No batching, paged KV cache or scheduling (vLLM-style continuous batching).
+- No EOS stop; generation is limited to the 1024-token context.
+- The tiled CUDA GEMM kernel assumes sizes are multiples of 16.
 
 ## Related work
 
-- Simon Boehm, [*How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance*](https://siboehm.com/articles/22/CUDA-MMM) and [SGEMM_CUDA](https://github.com/siboehm/SGEMM_CUDA): a much deeper walk through the same CUDA GEMM path.
+- Andrej Karpathy, [llm.c](https://github.com/karpathy/llm.c) and [nanoGPT](https://github.com/karpathy/nanoGPT): GPT-2 in plain C/CUDA and PyTorch.
+- Simon Boehm, [*How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance*](https://siboehm.com/articles/22/CUDA-MMM): a much deeper walk through the same CUDA GEMM path.
+- [Transformer Explainer](https://poloclub.github.io/transformer-explainer/): an interactive view of GPT-2's attention.
 
 ## Tech
 
-C++20 · CMake · `std::thread` / `mutex` / `condition_variable` / `latch` · ARM NEON (auto-vectorized) · CUDA · cuBLAS · PyTorch (training/export only)
+C++20 · CMake · CUDA · cuBLAS · GoogleTest · `std::thread` / `mutex` / `condition_variable` · ARM NEON (auto-vectorized) · PyTorch + Hugging Face Transformers (weight export only)
