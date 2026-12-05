@@ -125,3 +125,31 @@ __host__ CudaTensor attn_scores(
  * @throws std::invalid_argument if d % n_head != 0 or L exceeds the cache.
  */
 __host__ CudaTensor attn_values(const CudaTensor &probs, const CudaTensor &v_cache);
+
+/**
+ * @brief Causal multi-head self-attention on the GPU, with KV cache (same as the CPU attention).
+ *
+ * c_attn -> split_qkv (K/V appended to the caches) -> scores + mask -> softmax
+ * -> weighted sum of V -> c_proj. All intermediates stay in GPU memory.
+ * The caller advances len by T afterwards (once per forward, not per layer).
+ * @param input [T, d] output of ln_1.
+ * @param attn_weight [d, 3d] c_attn weight.
+ * @param attn_bias [3d] c_attn bias.
+ * @param proj_weight [d, d] c_proj weight.
+ * @param proj_bias [d] c_proj bias.
+ * @param k_cache [context, d] this layer's key cache; rows len .. len+T-1 are written.
+ * @param v_cache [context, d] this layer's value cache; same rows.
+ * @param len tokens already in the cache (0 for prefill).
+ * @param n_head number of heads (12 for GPT-2 small).
+ * @return new [T, d] GPU tensor.
+ */
+__host__ CudaTensor attention(
+    const CudaTensor &input,
+    const CudaTensor &attn_weight,
+    const CudaTensor &attn_bias,
+    const CudaTensor &proj_weight,
+    const CudaTensor &proj_bias,
+    CudaTensor &k_cache,
+    CudaTensor &v_cache,
+    const int len,
+    const int n_head = 12);

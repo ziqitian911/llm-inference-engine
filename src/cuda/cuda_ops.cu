@@ -644,3 +644,25 @@ __host__ CudaTensor embedding(const int *d_ids, const int T, const CudaTensor &w
     CUDA_CHECK(cudaGetLastError());
     return out;
 }
+
+__host__ CudaTensor attention(
+    const CudaTensor &input,
+    const CudaTensor &attn_weight,
+    const CudaTensor &attn_bias,
+    const CudaTensor &proj_weight,
+    const CudaTensor &proj_bias,
+    CudaTensor &k_cache,
+    CudaTensor &v_cache,
+    const int len,
+    const int n_head)
+{
+    // same 6 steps as the CPU attention, each one a GPU op;
+    // every intermediate stays in GPU memory
+    const CudaTensor qkv = linear(input, attn_weight, attn_bias); // [T, 3d]
+    const CudaTensor q = split_qkv(qkv, k_cache, v_cache, len);   // [T, d], K/V appended at row len
+    CudaTensor scores = attn_scores(q, k_cache, len, n_head);      // [n_head, T, len+T], future = -inf
+    softmax(scores);                                               // each row -> weights summing to 1
+    const CudaTensor y = attn_values(scores, v_cache);             // [T, d], heads already concatenated
+    return linear(y, proj_weight, proj_bias);                      // [T, d]
+}
+

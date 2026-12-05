@@ -624,3 +624,71 @@ TEST(CudaOps, AttnValuesRejectsBadInputs)
     const CudaTensor odd_cache({8, 25});
     EXPECT_THROW(attn_values(probs, odd_cache), std::invalid_argument); // 25 % 12 != 0
 }
+
+/**
+ * Full GPU attention vs the CPU attention (which already matches PyTorch).
+ * Same weights, same input, same starting caches on both sides; then:
+ *   1. prefill: 4 tokens, len = 0
+ *   2. decode:  1 more token, len = 4, reading the 4 cached K/V rows
+ * Outputs AND caches must agree after each call, so the GPU caches are
+ * proven to hold the right K/V for later steps.
+ * Weights ~0.02 in size like real GPT-2 weights, so softmax is not saturated
+ * and the weighting really matters. Tolerance 1e-4: several float reductions
+ * (two GEMMs, dot products, softmax) summed in different orders.
+ */
+static Tensor pattern(const std::vector<int> &shape, const float freq, const float scale)
+{
+    int n = 1;
+    for (const int s : shape)
+    {
+        n *= s;
+    }
+    std::vector<float> v(n);
+    for (int i = 0; i < n; i++)
+    {
+        v[i] = scale * std::sin(freq * i);
+    }
+    return Tensor(shape, v);
+}
+
+TEST(CudaOps, AttentionMatchesCpuPrefillThenDecode)
+{
+    const int d = 768;
+    const int context = 16;
+
+    const Tensor attn_w = pattern({d, 3 * d}, 0.013f, 0.02f);
+    const Tensor attn_b = pattern({3 * d}, 0.31f, 0.02f);
+    const Tensor proj_w = pattern({d, d}, 0.017f, 0.02f);
+    const Tensor proj_b = pattern({d}, 0.29f, 0.02f);
+
+    const CudaTensor g_attn_w(attn_w), g_attn_b(attn_b), g_proj_w(proj_w), g_proj_b(proj_b);
+
+    Tensor k_cpu({context, d}), v_cpu({context, d});
+    CudaTensor k_gpu({context, d}), v_gpu({context, d});
+
+    const auto check = [&](const Tensor &x, const int len)
+    {
+        const Tensor want = attention(x, attn_w, attn_b, proj_w, proj_b, k_cpu, v_cpu, len);
+        const Tensor got = attention(CudaTensor(x), g_attn_w, g_attn_b, g_proj_w, g_proj_b,
+                                     k_gpu, v_gpu, len).to_host();
+        ASSERT_EQ(got.shape(), want.shape());
+        for (int i = 0; i < want.size(); i++)
+        {
+            EXPECT_NEAR(got[i], want[i], 1e-4f) << "output mismatch at " << i << " (len " << len << ")";
+        }
+
+        // the rows written so far must match too; later steps depend on them
+        const int filled = (len + x.dim(0)) * d;
+        const Tensor k = k_gpu.to_host();
+        const Tensor v = v_gpu.to_host();
+        for (int i = 0; i < filled; i++)
+        {
+            EXPECT_NEAR(k[i], k_cpu[i], 1e-4f) << "k_cache mismatch at " << i;
+            EXPECT_NEAR(v[i], v_cpu[i], 1e-4f) << "v_cache mismatch at " << i;
+        }
+    };
+
+    check(pattern({4, d}, 0.05f, 1.0f), 0); // prefill
+    check(pattern({1, d}, 0.07f, 1.0f), 4); // decode
+}
+
