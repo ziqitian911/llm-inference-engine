@@ -301,6 +301,56 @@ __global__ void attn_scores_kernel(
 }
 
 /**
+ * @brief One thread per output number: out[i][c] = sum_j probs[head][i][j] * V[j][c], head = c / head_dim.
+ *
+ * This is probs_h x V_h for all heads at once, and the result is written straight
+ * into the concatenated [T, d] layout (head h fills columns h*head_dim ..), so no
+ * separate "merge heads" step is needed.
+ * Neighbouring threads have neighbouring c, so they read neighbouring V addresses (coalesced).
+ * @param probs [n_head, T, L] attention weights (softmax output; masked entries are 0).
+ * @param v_cache [context, d] values; rows 0 .. L-1 are valid.
+ * @param out [T, d] output.
+ * @param T number of new tokens.
+ * @param L len + T, tokens that can be attended to.
+ * @param d model width (768).
+ * @param head_dim d / n_head (64).
+ */
+__global__ void attn_values_kernel(
+    const float *probs,
+    const float *v_cache,
+    float *out,
+    const int T,
+    const int L,
+    const int d,
+    const int head_dim)
+{
+    const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+    if (tid >= T * d)
+    {
+        return;
+    }
+
+    // which output number am I: row i (new token), column c (0 .. 767)
+    const int i = tid / d;
+    const int c = tid % d;
+    // column c belongs to this head (64 columns per head)
+    const int head = c / head_dim;
+
+    // row i of this head's weight table: L weights, one per token
+    const float *p_row = probs + (head * T + i) * L;
+
+    // weighted sum of column c over all L tokens' V rows
+    float sum = 0.0f;
+    for (int j = 0; j < L; j++)
+    {
+        sum += p_row[j] * v_cache[j * d + c];
+    }
+
+    // out is [T, d] row-major, so its flat index is exactly tid
+    out[tid] = sum;
+}
+
+/**
  * @brief One thread per element: out[i] += bias[column of i] (broadcast over rows).
  * @param a [M, N] output, device pointer, updated in place.
  * @param b [N] bias, device pointer; every row reuses the same N values.
@@ -437,6 +487,34 @@ __host__ CudaTensor attn_scores(
 
     attn_scores_kernel<<<blocks, threads>>>(
         q.data(), k_cache.data(), out.data(), T, L, d, head_dim, len, total);
+    CUDA_CHECK(cudaGetLastError());
+    return out;
+}
+
+__host__ CudaTensor attn_values(const CudaTensor &probs, const CudaTensor &v_cache)
+{
+    const int n_head = probs.dim(0);
+    const int T = probs.dim(1);
+    const int L = probs.dim(2);
+    const int d = v_cache.dim(1);
+
+    if (d % n_head != 0)
+    {
+        throw std::invalid_argument("attn_values: d must be divisible by n_head");
+    }
+    // the weights cover L tokens, so the cache must hold at least L rows
+    if (L > v_cache.dim(0))
+    {
+        throw std::invalid_argument("attn_values: probs cover more tokens than the cache holds");
+    }
+
+    CudaTensor out({T, d});
+
+    const int threads = 256;
+    const int blocks = (T * d + threads - 1) / threads;
+
+    attn_values_kernel<<<blocks, threads>>>(
+        probs.data(), v_cache.data(), out.data(), T, L, d, d / n_head);
     CUDA_CHECK(cudaGetLastError());
     return out;
 }

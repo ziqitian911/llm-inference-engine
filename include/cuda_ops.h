@@ -113,3 +113,15 @@ __host__ CudaTensor attn_scores(
     const CudaTensor &k_cache,
     const int len,
     const int n_head = 12);
+
+/**
+ * @brief Weighted sum of values for all heads: probs_h x V_h, heads concatenated.
+ *
+ * One thread per output number. Head h writes columns h*head_dim .. of the result,
+ * so the output is already the [T, d] "merged heads" tensor that c_proj expects.
+ * @param probs [n_head, T, L] attention weights (after softmax).
+ * @param v_cache [context, d] values; rows 0 .. L-1 must be filled.
+ * @return new [T, d] GPU tensor.
+ * @throws std::invalid_argument if d % n_head != 0 or L exceeds the cache.
+ */
+__host__ CudaTensor attn_values(const CudaTensor &probs, const CudaTensor &v_cache);

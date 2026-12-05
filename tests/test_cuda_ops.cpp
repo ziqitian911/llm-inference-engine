@@ -546,3 +546,81 @@ TEST(CudaOps, AttnScoresRejectsBadInputs)
     const CudaTensor narrow_cache({4, 23});
     EXPECT_THROW(attn_scores(q, narrow_cache, 0, 12), std::invalid_argument); // width != d
 }
+
+/**
+ * attn_values: reference built on the CPU straight from the definition
+ *   out[i][h*64 + x] = sum_j probs[h][i][j] * V[j][h*64 + x]
+ * computed in double. Real GPT-2 sizes (d = 768, 12 heads).
+ * probs are arbitrary (not normalized): the kernel is just a weighted sum,
+ * and distinct values per head / row / column catch any wrong offset.
+ * Cache rows from L on are filled with NaN: if the kernel read past the
+ * valid tokens, NaN would spread into the result and the test would fail.
+ * Tolerance 1e-4: up to L float products summed in a different order.
+ *  - prefill: T = 4, L = 4
+ *  - decode:  T = 1, L = 5
+ *  - mixed:   T = 3, L = 5
+ */
+static void check_attn_values(const int T, const int L)
+{
+    const int d = 768;
+    const int n_head = 12;
+    const int head_dim = d / n_head;
+    const int context = 16;
+
+    std::vector<float> p_v(n_head * T * L);
+    for (int i = 0; i < n_head * T * L; i++)
+    {
+        p_v[i] = std::sin(0.53f * i);
+    }
+    std::vector<float> v_v(context * d, std::numeric_limits<float>::quiet_NaN());
+    for (int i = 0; i < L * d; i++)
+    {
+        v_v[i] = std::cos(0.07f * i);
+    }
+
+    const CudaTensor probs(Tensor({n_head, T, L}, p_v));
+    const CudaTensor v_cache(Tensor({context, d}, v_v));
+
+    const Tensor out = attn_values(probs, v_cache).to_host();
+    ASSERT_EQ(out.shape(), (std::vector<int>{T, d}));
+
+    for (int i = 0; i < T; i++)
+    {
+        for (int c = 0; c < d; c++)
+        {
+            const int h = c / head_dim;
+            double want = 0.0;
+            for (int j = 0; j < L; j++)
+            {
+                want += static_cast<double>(p_v[(h * T + i) * L + j]) * v_v[j * d + c];
+            }
+            EXPECT_NEAR(out[i * d + c], want, 1e-4) << "mismatch at row " << i << " col " << c;
+        }
+    }
+}
+
+TEST(CudaOps, AttnValuesPrefill)
+{
+    check_attn_values(4, 4);
+}
+
+TEST(CudaOps, AttnValuesDecode)
+{
+    check_attn_values(1, 5);
+}
+
+TEST(CudaOps, AttnValuesMixed)
+{
+    check_attn_values(3, 5);
+}
+
+TEST(CudaOps, AttnValuesRejectsBadInputs)
+{
+    const CudaTensor probs({12, 2, 5});
+
+    const CudaTensor short_cache({4, 24});
+    EXPECT_THROW(attn_values(probs, short_cache), std::invalid_argument); // L = 5 > 4 rows
+
+    const CudaTensor odd_cache({8, 25});
+    EXPECT_THROW(attn_values(probs, odd_cache), std::invalid_argument); // 25 % 12 != 0
+}
