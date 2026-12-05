@@ -5,6 +5,7 @@ An inference engine **written from scratch in C++20 and CUDA**, with no deep-lea
 | | CPU (Apple M4 Pro) | GPU (RTX 5070 Ti Laptop) |
 |:---|---:|---:|
 | GPT-2 small, 20 new tokens | 8.3 &rarr; **103 tokens/s** (~12&times;) | **~510 tokens/s** (~14&times; the CPU on the same machine) |
+| KV cache vs recomputing everything | **7.7&times;** at 20 tokens, **30.5&times;** at 100, **367&times;** per step at 1024 | |
 | Square GEMM, N=2048 | 1.8 &rarr; **312 GFLOPS** (~170&times;) | hand-written kernel at ~14% of cuBLAS |
 
 Greedy output matches PyTorch token for token on both backends.
@@ -35,9 +36,19 @@ Every part was written and checked against PyTorch one at a time: embedding, Lay
 | Move `Tensor::operator[]` into the header so it can inline | 0.44 s | 45.8 |
 | `lm_head`: 8 independent accumulators | 0.19 s | 103 |
 
-- **The KV cache gave 2.3&times;, not 12&times;.** Timing each part showed why: `lm_head` (`[1, 768] × [768, 50257]`, reading all 154 MB of `wte` every token) was ~44 ms per step, ~85% of the total. Amdahl's law.
+- **At first the KV cache gave only 2.3&times;.** Timing each part showed why: `lm_head` (`[1, 768] × [768, 50257]`, reading all 154 MB of `wte` every token) was ~44 ms per step, ~85% of the total. Amdahl's law.
 - **An out-of-line `operator[]` blocked vectorization.** `-Rpass-missed` showed the loop could not be vectorized because the call was defined in another `.cpp`. Moving it into the class: `lm_head` 44 &rarr; 15 ms per step.
-- **Vectorized multiplies, serial adds.** The assembly then showed `fmul.4s` but 16 serial `fadd` instructions: floating-point addition is not associative, so the compiler must keep one `sum += ...` chain in order. Splitting it into independent accumulators: 1 &rarr; 4 &rarr; 8 sums = 15.4 &rarr; 6.8 &rarr; 3.65 ms; 16 sums was slower (4.1 ms). Letting the compiler reorder (`#pragma clang fp reassociate(on)`) reached 2.0 ms. I kept the hand-written version because it does not depend on a Clang-only pragma. At 2.0 ms the step reads `wte` at ~77 GB/s, still well below the M4 Pro's 273 GB/s, so there is room left.
+- **Vectorized multiplies, serial adds.** The assembly then showed `fmul.4s` but 16 serial `fadd` instructions: floating-point addition is not associative, so the compiler must keep one `sum += ...` chain in order. Splitting it into independent accumulators: 1 &rarr; 4 &rarr; 8 sums = 15.4 &rarr; 6.8 &rarr; 3.65 ms; 16 sums was slower (4.1 ms). Letting the compiler reorder (`#pragma clang fp reassociate(on)`) reached 2.0 ms. I kept the hand-written version because it does not depend on a Clang-only pragma.
+
+#### Measured with the benchmark suite
+
+`bench_roofline`, `bench_gemm` and `bench_kvcache` write CSVs (with machine, commit, build type and power source in every row) to `bench/results/`; `python/plot_bench.py` turns them into plots and [`bench/REPORT.md`](bench/REPORT.md). Medians with p10&ndash;p90, variants interleaved, a drift check before and after, and every result checked for correctness. Highlights on the M4 Pro (current code, so the no-cache baseline already includes the optimizations above):
+
+- **KV cache, end to end:** 20 tokens 1.56 &rarr; 0.20 s (**7.7&times;**), 100 tokens 30.9 &rarr; 1.01 s (**30.5&times;**). The gap grows with length, as it should.
+- **Cost per step matches the theory.** Fitting the single-step latency over L = 8&hellip;1024: no cache t(L) &asymp; 10.8 + 5.34&middot;L + 0.0019&middot;L&sup2; ms (quadratic, R&sup2; = 1.000), KV cache t(L) &asymp; 9.1 + 0.011&middot;L ms (linear, R&sup2; = 0.990). At L = 1024 one step is 7.46 s vs 20.3 ms (**367&times;**). Summing the KV-cache model over a full 1020-token generation predicts 14.85 s; measured: 14.38 s (+3.3 %).
+- **Decode is memory-bound.** The measured single-thread read bandwidth is ~102 GB/s. At T = 1, the GPT-2 linear layers reach ~60&ndash;68 GB/s (60&ndash;67 % of it), and `lm_head` ~40&ndash;48 GB/s. Multithreading the row-split GEMM does not help at T = 1 (see below).
+
+![KV cache: single-step latency vs context length](bench/plots/kv_step_latency.png)
 
 ### GPU: ~510 tokens/s (RTX 5070 Ti Laptop)
 
@@ -86,7 +97,7 @@ Square N&times;N `float32` matrix multiply, GFLOPS = 2N&sup3; / time (higher is 
 - **One keyword unlocked SIMD.** After reordering the loops (`ijk` &rarr; `ikj`) for sequential memory access, adding `__restrict__` told the compiler the matrices don't overlap, so it auto-vectorized the inner loop with NEON (confirmed with `-Rpass=loop-vectorize`): ~1.1 &rarr; ~32 GFLOPS.
 - **Same optimization, opposite result.** Cache blocking was slower than plain reordering on the M4 Pro (27 vs. 33 GFLOPS at N=2048, 16 MB L2), but ~30% faster on an Intel Core Ultra 9 275HX. Optimizations are hardware-specific; measure on the target.
 - **A thread pool isn't automatically faster.** On the M4 Pro, a persistent pool and spawning threads per call tie at every size. On the Intel machine the pool was ~1.9&times; faster at N=512, likely because thread startup is a large share of a ~1 ms job.
-- **Decode is a different shape.** For `lm_head` with one token (`[1, 768] × [768, 50257]`), multithreading by rows left 13 of 14 threads idle and was slower than one thread: a single-row GEMM (GEMV) has to be split by columns, and it is limited by memory bandwidth, not compute (`src/bench_lmhead.cpp`).
+- **Decode is a different shape.** For `lm_head` with one token (`[1, 768] × [768, 50257]`), multithreading by rows left 13 of 14 threads idle and was slower than one thread: a single-row GEMM (GEMV) has to be split by columns, and it is limited by memory bandwidth, not compute (`src/bench_gemm.cpp`, part 2).
 
 **GPU**
 
@@ -108,7 +119,11 @@ python python/export_gpt2.py     # writes model/gpt2.bin (~500 MB)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/main                     # CPU (and GPU, if built) generation + checks against PyTorch
-./build/bench                    # GEMM benchmark
+./build/bench                    # square GEMM benchmark (milestone 2)
+./build/bench_roofline           # machine ceilings: memory bandwidth and peak FLOPS
+./build/bench_gemm               # GEMM on square and GPT-2 shapes, T = 1 ... 512
+./build/bench_kvcache            # KV cache vs no cache (add --quick for a short run)
+python python/plot_bench.py      # plots + bench/REPORT.md from the newest CSVs (needs matplotlib)
 
 # 3) unit tests (GPU ops vs the CPU reference; CUDA builds only)
 ctest --test-dir build --output-on-failure
@@ -137,6 +152,8 @@ The original MNIST MLP (milestone 1: `python/export.py`, prediction `7`, same as
 | `src/cuda/cuda_ops.cu` | GPU operators (kernels + cuBLAS) |
 | `src/cuda/gpt2_cuda.cu` | `GPT2Cuda`: weights resident on the GPU, KV cache, forward, generate |
 | `src/cuda/gemm.cu` | CUDA GEMM kernels for the benchmark (naive, tiled, cuBLAS) |
+| `src/bench_*.cpp`, `include/bench_common.h` | Benchmarks (roofline, GEMM, KV cache) writing CSVs to `bench/results/` |
+| `python/plot_bench.py`, `bench/` | Plots and the generated benchmark report |
 | `tests/` | GoogleTest unit tests |
 
 ## Limitations and future work
