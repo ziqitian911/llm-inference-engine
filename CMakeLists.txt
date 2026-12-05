@@ -60,6 +60,18 @@ endforeach()
 target_include_directories(main PRIVATE include)
 target_include_directories(bench PRIVATE include)
 
+# Unit tests: download GoogleTest at configure time
+include(FetchContent)
+FetchContent_Declare(
+    googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(googletest)
+
+enable_testing()
+include(GoogleTest)
+
 # Optional CUDA backend: build GPU kernels + cuBLAS only if a CUDA compiler exists.
 option(ENABLE_CUDA "Build the CUDA backend if a CUDA compiler is available" ON)
 include(CheckLanguage)
@@ -71,11 +83,38 @@ if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     find_package(CUDAToolkit REQUIRED)
 
     foreach(target main bench)
-        target_sources(${target} PRIVATE src/cuda/gemm.cu)
+        target_sources(${target} PRIVATE 
+            src/cuda/gemm.cu 
+            src/cuda/cuda_tensor.cu 
+            src/cuda/cuda_ops.cu
+            src/cuda/cublas_handle.cu)
         set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES 120)
         target_link_libraries(${target} PRIVATE CUDA::cublas)
         target_compile_definitions(${target} PRIVATE USE_CUDA)
     endforeach()
+
+    # GPU GPT-2 (only main needs it)
+    target_sources(main PRIVATE src/cuda/gpt2_cuda.cu)
+
+    
+    # CUDA unit tests (only built when CUDA is available)
+    add_executable(cuda_tests
+        tests/test_cuda_tensor.cpp
+        tests/test_cuda_ops.cpp
+        src/tensor.cpp
+        src/ops.cpp
+        src/gemm.cpp
+        src/threadpool.cpp
+        src/gpt2.cpp
+        src/sampling.cpp
+        src/cuda/cuda_tensor.cu
+        src/cuda/cuda_ops.cu
+        src/cuda/cublas_handle.cu)
+    target_include_directories(cuda_tests PRIVATE include)
+    set_target_properties(cuda_tests PROPERTIES CUDA_ARCHITECTURES 120)
+    target_link_libraries(cuda_tests PRIVATE GTest::gtest_main CUDA::cudart CUDA::cublas)
+    gtest_discover_tests(cuda_tests)
+
 
     message(STATUS "CUDA found: building GPU backend")
 else()

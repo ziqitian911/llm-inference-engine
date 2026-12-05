@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "ops.h"
 
 #include <stdexcept>
 #include <algorithm>
@@ -114,4 +115,16 @@ int sample(const Tensor &probs, std::mt19937 &rng)
     // picks index i with probability proportional to probs[i]
     std::discrete_distribution<int> dist(probs.begin(), probs.end());
     return dist(rng);
+}
+
+int pick_next(const Tensor &logits, float temperature, int top_k, float top_p, std::mt19937 &rng)
+{
+    if (temperature == 0.0f)
+    {
+        // greedy: take the highest score
+        return std::max_element(logits.begin(), logits.end()) - logits.begin();
+    }
+    // temperature -> top-k -> softmax -> top-p -> draw one
+    const Tensor probs = softmax(apply_top_k(apply_temperature(logits, temperature), top_k));
+    return sample(apply_top_p(probs, top_p), rng);
 }

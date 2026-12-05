@@ -195,20 +195,7 @@ std::vector<int> generate(
         Tensor before_logits = forward(input, weight_map, cache);
         Tensor logits = lm_head(before_logits, wte);
 
-        int next;
-        if (temperature == 0.0f)
-        {
-            // greedy: take the highest score
-            next = std::max_element(logits.begin(), logits.end()) - logits.begin();
-        }
-        else
-        {
-            // temperature -> top-k -> softmax -> top-p -> draw one
-            Tensor probs = softmax(apply_top_k(apply_temperature(logits, temperature), top_k));
-            next = sample(apply_top_p(probs, top_p), rng);
-        }
-
-        out.push_back(next);
+        out.push_back(pick_next(logits, temperature, top_k, top_p, rng));
     }
 
     return out;

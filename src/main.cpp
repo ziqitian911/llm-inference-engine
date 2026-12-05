@@ -5,6 +5,10 @@
 #include "gpt2.h"
 #include "loader.h"
 
+#ifdef USE_CUDA
+#include "gpt2_cuda.h"
+#endif
+
 // print ids on one line, ready to paste into the Python decoder
 static void print_ids(const std::vector<int> &ids)
 {
@@ -42,6 +46,36 @@ int main()
     std::vector<int> sampled = generate(prompt, m, 40, 0.8f, 50, 0.9f);
     std::cout << "sampled: ";
     print_ids(sampled);
+
+#ifdef USE_CUDA
+    // ---- same checks on the GPU ----
+    std::cout << "\n[GPU]" << std::endl;
+
+    start = std::chrono::steady_clock::now();
+    GPT2Cuda gpu(m); // weights cross PCIe once, here
+    end = std::chrono::steady_clock::now();
+    std::cout << "upload weights: " << std::chrono::duration<double>(end - start).count() << " s" << std::endl;
+
+    // first run pays one-time costs (cuBLAS setup, first kernel launches); time the second
+    gpu.generate(prompt, 20);
+
+    start = std::chrono::steady_clock::now();
+    std::vector<int> gpu_greedy = gpu.generate(prompt, 20);
+    end = std::chrono::steady_clock::now();
+    const double gpu_seconds = std::chrono::duration<double>(end - start).count();
+
+    std::cout << "greedy:  ";
+    print_ids(gpu_greedy);
+    std::cout << "matches PyTorch: " << (gpu_greedy == expected ? "yes" : "NO") << std::endl;
+    std::cout << "time: " << gpu_seconds << " s, " << 20 / gpu_seconds << " tokens/s" << std::endl;
+
+    std::vector<int> gpu_top1 = gpu.generate(prompt, 20, 0.8f, 1, 1.0f);
+    std::cout << "top_k=1 equals greedy: " << (gpu_top1 == gpu_greedy ? "yes" : "NO") << std::endl;
+
+    std::vector<int> gpu_sampled = gpu.generate(prompt, 40, 0.8f, 50, 0.9f);
+    std::cout << "sampled: ";
+    print_ids(gpu_sampled);
+#endif
 
     return 0;
 }
