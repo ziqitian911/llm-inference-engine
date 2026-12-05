@@ -71,6 +71,9 @@ if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
         target_compile_definitions(${target} PRIVATE USE_CUDA)
     endforeach()
 
+    # GPU GPT-2 (only main needs it)
+    target_sources(main PRIVATE src/cuda/gpt2_cuda.cu)
+
     
     # CUDA unit tests (only built when CUDA is available)
     add_executable(cuda_tests
