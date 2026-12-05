@@ -149,6 +149,7 @@ Tensor lm_head(const Tensor &input, const Tensor &wte)
  * @param temperature 0 means greedy (argmax); > 0 divides logits before sampling (higher = more random)
  * @param top_k keep only the k highest-scoring tokens before sampling
  * @param top_p keep the smallest set of tokens whose probabilities sum to >= p
+ * @param use_cache false = recompute the whole sequence every step (baseline for benchmarks)
  * @return prompt ids followed by the n_tokens generated ids
  * @throws std::out_of_range if a weight is missing from weight_map
  * @throws std::invalid_argument if the prompt plus n_tokens exceeds the context length
@@ -159,7 +160,8 @@ std::vector<int> generate(
     int n_tokens,
     float temperature,
     int top_k,
-    float top_p)
+    float top_p,
+    bool use_cache)
 {
 
     const int context_length = weight_map.at("transformer.wpe.weight").dim(0);
@@ -178,9 +180,12 @@ std::vector<int> generate(
     {
         std::vector<int> input;
 
-        if (i == 0)
+        if (i == 0 || !use_cache)
         {
-            input = out; // prefill: the whole prompt
+            // prefill: the whole sequence so far
+            // without KV cache every step is a prefill: forget the cache and recompute all tokens
+            cache.len = 0;
+            input = out;
         }
         else
         {
