@@ -94,9 +94,9 @@ def kv_report(results, plots, md):
 
     md.append("## KV cache\n")
 
+    by_n = {}
     if head_path:
         # one run per generation length (--tokens N): keep the newest file for each N
-        by_n = {}
         for path in sorted(glob.glob(os.path.join(results, "kv_headline_*.csv"))):
             rows = read_csv(path)
             by_n[int(rows[0]["new_tokens"])] = (path, rows)
@@ -116,7 +116,7 @@ def kv_report(results, plots, md):
         md.append("\nSources: " + ", ".join(f"`{os.path.basename(p)}`" for p, _ in by_n.values()))
         md.append(f"— {env_line(by_n[max(by_n)][1][0])}\n")
 
-    cache_fit = None
+    cache_fit = nocache_fit = None
     if step_path:
         rows = read_csv(step_path)
         md.append(f"### Single-step latency vs context length L\n\nSource: `{os.path.basename(step_path)}`\n")
@@ -158,6 +158,8 @@ def kv_report(results, plots, md):
                 md.append(f"- {mode}: t(L) ≈ {terms} ms, R² = {r2:.4f}")
                 if mode == "kv-cache":
                     cache_fit = coef
+                else:
+                    nocache_fit = coef
         ax.set_xscale("log", base=2)
         ax.set_yscale("log")
         ax.set_xlabel("context length L (tokens already in the sequence)")
@@ -206,6 +208,49 @@ def kv_report(results, plots, md):
         fig.savefig(out)
         plt.close(fig)
         md.append(f"\n![generation]({os.path.relpath(out, os.path.dirname(plots))})\n")
+
+    # ---- total time to generate N tokens: only over the range no-cache was actually measured
+    if by_n and gen_path:
+        n_max = max(by_n)
+        steps = [float(r["total_ms"]) for r in read_csv(gen_path)]
+        if len(steps) >= n_max:
+            prompt = int(by_n[n_max][1][0]["prompt_tokens"])
+            ns = np.arange(1, n_max + 1)
+            cache_total = np.cumsum(steps[:n_max]) / 1e3  # measured: every step of the full run
+
+            fig, ax = plt.subplots(figsize=(7.5, 4.4))
+            ax.plot(ns, cache_total, color=C1, label="kv-cache (measured, every step)")
+            if nocache_fit is not None:
+                # step i sees prompt + i tokens; sum the single-step model over the steps
+                L = prompt + np.arange(n_max)
+                model = np.cumsum(poly(nocache_fit, L.astype(float))) / 1e3
+                ax.plot(ns, model, "--", color=C2, linewidth=1.2, label="no-cache (model from single-step fit)")
+            for n, (_, rows) in sorted(by_n.items()):
+                for r in rows:
+                    color = C2 if r["mode"] == "no-cache" else C1
+                    med = float(r["t_median_s"])
+                    err = [[med - float(r["t_p10_s"])], [float(r["t_p90_s"]) - med]]
+                    ax.errorbar([n], [med], yerr=err, fmt="o", color=color, capsize=3, zorder=3)
+                nc = next((float(r["t_median_s"]) for r in rows if r["mode"] == "no-cache"), None)
+                kc = next((float(r["t_median_s"]) for r in rows if r["mode"] == "kv-cache"), None)
+                if nc and kc:
+                    ax.annotate(f"{nc / kc:.1f}×", (n, nc), textcoords="offset points", xytext=(-8, 8),
+                                ha="right", color=INK, fontsize=9)
+            ax.plot([], [], "o", color=INK2, label="end-to-end runs (median, p10–p90)")
+            ax.set_xlim(0, n_max * 1.05)
+            ax.set_ylim(bottom=0)
+            ax.set_xlabel("tokens generated after the 4-token prompt")
+            ax.set_ylabel("total time (s)")
+            ax.set_title("Total generation time: no cache vs KV cache")
+            ax.legend(loc="upper left")
+            out = os.path.join(plots, "kv_total_time.png")
+            fig.savefig(out)
+            plt.close(fig)
+            md.append("### Total generation time vs length\n")
+            md.append(f"Only up to N = {n_max}, the longest no-cache run actually measured. Dots are end-to-end "
+                      "runs; the kv-cache line sums the measured steps of the full run; the dashed line is the "
+                      "single-step model, drawn only between measured points (no extrapolation).\n")
+            md.append(f"![total time]({os.path.relpath(out, os.path.dirname(plots))})\n")
 
 
 # --------------------------------------------------------------------------- GEMM + roofline

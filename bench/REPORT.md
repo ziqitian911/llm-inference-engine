@@ -75,16 +75,17 @@ Correctness: 201/201 configurations passed the spot check.
 
 ## KV cache
 
-Source: `kv_headline_20261113-171242_abe8b0b.csv` — Apple M4 Pro · commit abe8b0b (clean) · Release · AC Power · 2026-11-13T17:12:42
+### "Hello, world!" + N greedy tokens, end to end
 
-### "Hello, world!" + 20 greedy tokens
+| N | mode | median s | p10 – p90 s | runs | tokens/s | correct | speedup |
+|---:|---|---:|---:|---:|---:|:---:|---:|
+| 20 | no-cache | 1.562 | 1.557 – 1.575 | 7 | 12.8 | yes |  |
+| 20 | kv-cache | 0.202 | 0.201 – 0.203 | 7 | 98.9 | yes | **7.7×** |
+| 100 | no-cache | 30.913 | 30.911 – 31.011 | 5 | 3.2 | yes |  |
+| 100 | kv-cache | 1.013 | 1.012 – 1.023 | 5 | 98.7 | yes | **30.5×** |
 
-| mode | median s | p10 – p90 s | runs | tokens/s | matches PyTorch |
-|---|---:|---:|---:|---:|:---:|
-| no-cache | 1.562 | 1.557 – 1.575 | 7 | 12.8 | yes |
-| kv-cache | 0.202 | 0.201 – 0.203 | 7 | 98.9 | yes |
-
-**Speedup: 7.73×** (ratio of medians)
+Sources: `kv_headline_20261113-171242_abe8b0b.csv`, `kv_headline_20261113-180211_aeffe87.csv`
+— Apple M4 Pro · commit aeffe87 (clean) · Release · AC Power · 2026-11-13T18:02:11
 
 ### Single-step latency vs context length L
 
@@ -118,4 +119,10 @@ Source: `kv_generation_20261113-171242_abe8b0b.csv`
 - cross-check: the kv-cache step model predicts 14.85 s for this run, measured 14.38 s (+3.3 %)
 
 ![generation](plots/kv_generation.png)
+
+### Total generation time vs length
+
+Only up to N = 100, the longest no-cache run actually measured. Dots are end-to-end runs; the kv-cache line sums the measured steps of the full run; the dashed line is the single-step model, drawn only between measured points (no extrapolation).
+
+![total time](plots/kv_total_time.png)
 
