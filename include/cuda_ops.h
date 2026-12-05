@@ -95,3 +95,21 @@ __host__ CudaTensor split_qkv(
     CudaTensor &k_cache,
     CudaTensor &v_cache,
     const int len);
+
+/**
+ * @brief Attention scores for all heads: Q_h x K_h^T / sqrt(head_dim), causal mask applied.
+ *
+ * One thread per score (naive GEMM style). Future positions get -inf,
+ * so a following softmax turns them into 0.
+ * @param q [T, d] queries of the new tokens (from split_qkv).
+ * @param k_cache [context, d] keys; rows 0 .. len+T-1 must already be filled.
+ * @param len tokens already in the cache before this call (0 for prefill).
+ * @param n_head number of heads (12 for GPT-2 small); head_dim = d / n_head.
+ * @return new [n_head, T, len + T] GPU tensor.
+ * @throws std::invalid_argument if d % n_head != 0, widths differ, or len + T exceeds the cache.
+ */
+__host__ CudaTensor attn_scores(
+    const CudaTensor &q,
+    const CudaTensor &k_cache,
+    const int len,
+    const int n_head = 12);

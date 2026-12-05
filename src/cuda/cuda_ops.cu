@@ -239,6 +239,68 @@ __global__ void split_qkv_kernel(
     }
 }
 /**
+ * @brief One thread per score: out[head][i][j] = Q_h[i] . K_h[j] / sqrt(head_dim), or -inf if j is in the future.
+ *
+ * This is Q_h x K_h^T for all heads at once: each cell of a matrix multiply is
+ * one dot product (same as the naive mtx_mul GEMM, inner length = head_dim).
+ * Q and K are read in place: head h is columns h*head_dim .. h*head_dim+head_dim-1
+ * of each 768-wide row, so no copy and no transpose are needed.
+ * @param q [T, d] queries of the new tokens.
+ * @param k_cache [context, d] keys; rows 0 .. L-1 are valid (old tokens + new ones).
+ * @param out [n_head, T, L] output, L = len + T.
+ * @param T number of new tokens (rows of each table).
+ * @param L len + T (columns of each table).
+ * @param d model width (768).
+ * @param head_dim d / n_head (64).
+ * @param len tokens already in the cache before this call.
+ * @param total n_head * T * L; extra threads in the last block do nothing.
+ */
+__global__ void attn_scores_kernel(
+    const float *q,
+    const float *k_cache,
+    float *out,
+    const int T,
+    const int L,
+    const int d,
+    const int head_dim,
+    const int len,
+    const int total)
+{
+    const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+    if (tid >= total)
+    {
+        return;
+    }
+
+    // flat index -> (head, i, j), biggest unit first (like seconds -> h:m:s):
+    // one table = T * L numbers, one row = L numbers
+    const int head = tid / (T * L);
+    const int i = (tid / L) % T;
+    const int j = tid % L;
+
+    // new token i sits at position len + i in the whole sequence;
+    // it may look at positions 0 .. len + i, not later ones (causal mask)
+    if (j > len + i)
+    {
+        out[tid] = -INFINITY; // exp(-inf) = 0 in softmax
+        return;
+    }
+
+    // start of this head's 64 numbers in row i of Q and row j of K
+    const float *q_row = q + i * d + head * head_dim;
+    const float *k_row = k_cache + j * d + head * head_dim;
+
+    float sum = 0.0f;
+    for (int x = 0; x < head_dim; x++)
+    {
+        sum += q_row[x] * k_row[x];
+    }
+
+    // out is [n_head, T, L] row-major, so its flat index is exactly tid
+    out[tid] = sum * rsqrtf(static_cast<float>(head_dim));
+}
+
+/**
  * @brief One thread per element: out[i] += bias[column of i] (broadcast over rows).
  * @param a [M, N] output, device pointer, updated in place.
  * @param b [N] bias, device pointer; every row reuses the same N values.
@@ -339,6 +401,44 @@ __host__ CudaTensor split_qkv(
         qkv.data(), q.data(), k_cache.data(), v_cache.data(), T, d, len);
     CUDA_CHECK(cudaGetLastError());
     return q;
+}
+
+__host__ CudaTensor attn_scores(
+    const CudaTensor &q,
+    const CudaTensor &k_cache,
+    const int len,
+    const int n_head)
+{
+    const int T = q.dim(0);
+    const int d = q.dim(1);
+
+    if (n_head <= 0 || d % n_head != 0)
+    {
+        throw std::invalid_argument("attn_scores: d must be divisible by n_head");
+    }
+    if (k_cache.dim(1) != d)
+    {
+        throw std::invalid_argument("attn_scores: q and k_cache must have the same width");
+    }
+    // the keys of rows 0 .. len+T-1 must already be in the cache (split_qkv wrote them)
+    if (len < 0 || len + T > k_cache.dim(0))
+    {
+        throw std::invalid_argument("attn_scores: len + T exceeds the cache");
+    }
+
+    const int L = len + T;
+    const int head_dim = d / n_head;
+
+    CudaTensor out({n_head, T, L});
+
+    const int total = out.size();
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+
+    attn_scores_kernel<<<blocks, threads>>>(
+        q.data(), k_cache.data(), out.data(), T, L, d, head_dim, len, total);
+    CUDA_CHECK(cudaGetLastError());
+    return out;
 }
 
 __host__ void residual(CudaTensor &a, const CudaTensor &b)

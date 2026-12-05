@@ -455,3 +455,94 @@ TEST(CudaOps, SplitQkvRejectsBadInputs)
     const CudaTensor bad_qkv({2, 3 * d + 1});
     EXPECT_THROW(split_qkv(bad_qkv, k_cache, v_cache, 0), std::invalid_argument); // not a multiple of 3
 }
+
+/**
+ * attn_scores: reference built on the CPU straight from the definition
+ *   scores[h][i][j] = sum_x Q[i][h*64 + x] * K[j][h*64 + x] / sqrt(64)   if j <= len + i
+ *                   = -inf                                                otherwise
+ * computed in double, so the only error is the GPU's float rounding.
+ * Real GPT-2 sizes (d = 768, 12 heads) so the head offsets are the real ones.
+ * Values follow a sin pattern: every cell differs and signs mix,
+ * so a wrong head / row / column offset changes the result.
+ * Tolerance 1e-4: 64 float products summed in a different order than the CPU.
+ *  - prefill: len = 0, T = 4 -> [12, 4, 4], upper triangle masked
+ *  - decode:  len = 4, T = 1 -> [12, 1, 5], nothing masked (the new token sees all)
+ *  - mixed:   len = 2, T = 3 -> [12, 3, 5], mask must use len + i, not i
+ */
+static void check_attn_scores(const int T, const int len)
+{
+    const int d = 768;
+    const int n_head = 12;
+    const int head_dim = d / n_head;
+    const int context = 16;
+    const int L = len + T;
+
+    std::vector<float> q_v(T * d);
+    for (int i = 0; i < T * d; i++)
+    {
+        q_v[i] = std::sin(0.37f * i);
+    }
+    std::vector<float> k_v(context * d);
+    for (int i = 0; i < context * d; i++)
+    {
+        k_v[i] = std::cos(0.11f * i);
+    }
+
+    const CudaTensor q(Tensor({T, d}, q_v));
+    const CudaTensor k_cache(Tensor({context, d}, k_v));
+
+    const Tensor s = attn_scores(q, k_cache, len, n_head).to_host();
+    ASSERT_EQ(s.shape(), (std::vector<int>{n_head, T, L}));
+
+    for (int h = 0; h < n_head; h++)
+    {
+        for (int i = 0; i < T; i++)
+        {
+            for (int j = 0; j < L; j++)
+            {
+                const float got = s[(h * T + i) * L + j];
+                if (j > len + i)
+                {
+                    EXPECT_TRUE(std::isinf(got) && got < 0)
+                        << "expected -inf at head " << h << " row " << i << " col " << j;
+                    continue;
+                }
+                double want = 0.0;
+                for (int x = 0; x < head_dim; x++)
+                {
+                    want += static_cast<double>(q_v[i * d + h * head_dim + x]) *
+                            k_v[j * d + h * head_dim + x];
+                }
+                want /= std::sqrt(static_cast<double>(head_dim));
+                EXPECT_NEAR(got, want, 1e-4) << "mismatch at head " << h << " row " << i << " col " << j;
+            }
+        }
+    }
+}
+
+TEST(CudaOps, AttnScoresPrefill)
+{
+    check_attn_scores(4, 0);
+}
+
+TEST(CudaOps, AttnScoresDecode)
+{
+    check_attn_scores(1, 4);
+}
+
+TEST(CudaOps, AttnScoresMixed)
+{
+    check_attn_scores(3, 2);
+}
+
+TEST(CudaOps, AttnScoresRejectsBadInputs)
+{
+    const CudaTensor q({2, 24});
+    const CudaTensor k_cache({4, 24});
+
+    EXPECT_THROW(attn_scores(q, k_cache, 3, 12), std::invalid_argument); // 3 + 2 > 4 rows
+    EXPECT_THROW(attn_scores(q, k_cache, 0, 5), std::invalid_argument);  // 24 % 5 != 0
+
+    const CudaTensor narrow_cache({4, 23});
+    EXPECT_THROW(attn_scores(q, narrow_cache, 0, 12), std::invalid_argument); // width != d
+}
